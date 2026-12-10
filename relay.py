@@ -46,7 +46,7 @@ import urllib.request
 import requests
 
 NAME = "codex-retry-relay"
-VERSION = "2.0.0"
+VERSION = "2.0.1"
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 HOME = os.environ.get("CODEX_RELAY_HOME", HERE)
@@ -399,8 +399,12 @@ class Handler(http.server.BaseHTTPRequestHandler):
         self.wfile.write(body)
 
     def handle_any(self):
-        if self.path.split("?")[0].startswith("/__relay"):
+        path = self.path.split("?")[0]
+        if path.startswith("/__relay"):
             self.control()
+            return
+        if path == "/favicon.ico":  # a browser viewing the status page; never forward it
+            self.send_bytes(204, b"")
             return
         active(+1)
         try:
@@ -618,7 +622,7 @@ def dashboard():
     stats = "".join(f"<tr><th>{e(k)}</th><td>{v}</td></tr>" for k, v in s["stats"].items())
     clients = "".join(f"<tr><th>{e(k)}</th><td>{v}</td></tr>" for k, v in s["clients"].items()) or "<tr><td>none yet</td></tr>"
     return f"""<!doctype html><html><head><meta charset="utf-8"><meta http-equiv="refresh" content="3">
-<title>{NAME}</title><style>
+<link rel="icon" href="data:,"><title>{NAME}</title><style>
 body{{font:14px system-ui,sans-serif;margin:24px;color:#222}} table{{border-collapse:collapse;margin:8px 24px 16px 0}}
 td,th{{border-bottom:1px solid #ddd;padding:4px 10px;text-align:left}} .ok{{color:#176b2c}} .bad{{color:#a4161a}}
 .wrap{{display:flex;flex-wrap:wrap}} h1{{font-size:18px}} small{{color:#666}}</style></head><body>

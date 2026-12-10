@@ -161,6 +161,10 @@ class RelayTest(unittest.TestCase):
         self.assertEqual(st["retry_delay_s"], 0.2)
         page = self.s.get("http://127.0.0.1:%d/__relay/" % RP)
         self.assertIn("codex-retry-relay", page.text)
+        self.assertIn('rel="icon"', page.text)
+        before = self.s.get("http://127.0.0.1:%d/__relay/status" % RP).json()["stats"]["requests"]
+        self.assertEqual(self.s.get("http://127.0.0.1:%d/favicon.ico" % RP).status_code, 204)
+        self.assertEqual(self.s.get("http://127.0.0.1:%d/__relay/status" % RP).json()["stats"]["requests"], before)
         r = self.s.post("http://127.0.0.1:%d/__relay/stop" % RP)
         self.assertEqual(r.status_code, 403)
 
