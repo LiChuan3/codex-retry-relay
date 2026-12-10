@@ -1,5 +1,8 @@
 relay.log
+relay.log.1
 *.log
 *.bak-*
+supervisor.lock
+supervisor.pid
 __pycache__/
 *.pyc

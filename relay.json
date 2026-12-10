@@ -1,4 +1,6 @@
 {
   "retry_delay_s": 0.5,
-  "retry_budget_s": 999999999
+  "retry_budget_s": 999999999,
+  "transient_budget_s": 120,
+  "proxy": ""
 }

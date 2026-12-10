@@ -1,75 +1,109 @@
 # codex-retry-relay
 
-Codex 命令行（ChatGPT 登录）碰到 "Selected model is at capacity" 时，服务器会让客户端等 5–6 分钟再重试。这个本地中转会在被拒后马上自动重发，直到 OpenAI 接受请求为止，Codex 那边看不到报错。
+Codex（ChatGPT 登录）经常报 "Selected model is at capacity"。报错后它要按服务器的要求等 5–6 分钟才重试，重试几次还不行就直接放弃。
 
-## 工作方式
-
-- `codexr` 启动 Codex 时加上 `-c openai_base_url=http://127.0.0.1:18765/backend-api/codex`，请求先发到本机中转，再由中转转发给 `https://chatgpt.com`（会走系统代理 `HTTPS_PROXY`）。
-- 中转会先缓存服务器的回复，直到模型真正开始输出或者回复结束：
-  - 如果是满载拒绝（`server_is_overloaded`、`policy_capacity_unavailable`），就丢掉这次回复，等 `retry_delay_s` 秒后原样重发。
-  - 其他回复（包括额度用完、上下文太长之类的错误）原样交给 Codex。
-- Codex 等待回复头时没有超时，所以中转可以一直重发，Codex 只会觉得在等。
-- 按 Esc 中断后，中转发现 Codex 断开就会停止重发。
-- WebSocket 握手一律回 426，Codex 会在这个会话里改用 HTTPS。每个 HTTPS 请求都是完整的，可以安全重发。代价是每一步都要上传整段对话。
-
-## 需要
-
-- Windows，PowerShell 5.1 以上
-- Python 3，装好 `requests`（`pip install requests`）
-- Codex 命令行（`npm install -g @openai/codex`），在 0.175.0 上测试过
+这个本地中转在被拒后 0.5 秒就重发，一直发到 OpenAI 接受为止，Codex 那边看不到报错。Windows 上的 **Codex 命令行、Codex 桌面端和 VS Code 插件**都能用。
 
 ## 安装
 
+需要 Windows、Python 3.8 以上，并装好 `requests`（`pip install requests`）。
+
 ```powershell
 git clone https://github.com/LiChuan3/codex-retry-relay "$env:USERPROFILE\.codex-retry"
-Copy-Item "$env:USERPROFILE\.codex-retry\shims\codexr.*" "$env:APPDATA\npm\"
+powershell -ExecutionPolicy Bypass -File "$env:USERPROFILE\.codex-retry\install.ps1"
 ```
 
-`shims` 里的两个文件只是让 `codexr` 能在任意目录下运行。也可以把它们放到 PATH 里的其他文件夹。
+安装脚本会做这几件事：
 
-`codexr.ps1` 依次在这几处找 Python：`%USERPROFILE%\miniconda3\pythonw.exe`、PATH 里的 `pythonw`、PATH 里的 `python`。
+1. 启动中转和守护进程。中转崩溃或卡住，守护进程会把它重新拉起来。同时设置开机自启（`HKCU\...\Run\CodexRetryRelay`，不弹窗口）。
+2. 在 `~/.codex/config.toml` 第一行加一行（加之前先备份）：
+   ```toml
+   openai_base_url = "http://127.0.0.1:18765/backend-api/codex"  # added by codex-retry-relay
+   ```
+   命令行、桌面端和 VS Code 插件都读这个文件，所以三个客户端都会走中转。
+3. 安装 `codexr` 命令。它会先确认中转在运行，没运行就启动；实在起不来，就直接连 chatgpt.com 运行 Codex，不至于用不了。
 
-## 使用
+装完以后：
 
-参数和 `codex` 一样：
+- **桌面端**：彻底退出（托盘里也要退出），再重新打开。
+- **VS Code**：运行 "Developer: Reload Window"。
+- **命令行**：新开的 `codex` 和 `codexr` 会话自动生效。
+
+装完可以打开状态页 http://127.0.0.1:18765/__relay/ ，确认三个客户端的请求都出现了。
+
+可选参数：
+
+- `-NoConfig`：不改 `config.toml`，只有 `codexr` 走中转。
+- `-NoAutostart`：不开机自启。
+- `-NoShims`：不装 `codexr` 命令。
+
+**升级**：`git pull` 后再运行一次 `install.ps1`。正在跑的中转会先把手上的请求处理完再换成新版本，不会打断 Codex。
+
+**卸载**：
 
 ```powershell
-codexr --dangerously-bypass-approvals-and-sandbox
+powershell -ExecutionPolicy Bypass -File "$env:USERPROFILE\.codex-retry\uninstall.ps1"
 ```
 
-第一次运行时中转会在后台自动启动，只监听 `127.0.0.1:18765`，之后一直常驻，下次直接复用。只有用 `codexr` 启动的 Codex 才走中转，原来的 `codex`、桌面端和 `config.toml` 都不受影响。
+卸载会删掉 `config.toml` 里那一行（同样先备份）、开机自启项和 `codexr` 命令，然后等中转空闲时停掉它。
+
+- 加 `-KeepRunning`：中转先不停，直到下次注销。还开着的 Codex 窗口可以继续用到你重启它们。
+- 加 `-Purge`：同时删除日志。
+
+卸载后要重启桌面端、重新加载 VS Code。
+
+## 工作方式
+
+中转把每个请求原样转发给 `https://chatgpt.com`。默认走系统代理，也可以在 `relay.json` 里指定。在模型开始输出之前，中转会先把服务器的回复缓存下来，判断属于哪一类：
+
+| 情况 | 例子 | 怎么处理 |
+|---|---|---|
+| 满载拒绝 | `server_is_overloaded`、`queue_full`、`flex_unavailable`、`policy_capacity_unavailable`、"at capacity" | 每隔 `retry_delay_s` 重发，默认不限时 |
+| 临时故障 | 网络断开、502/503/504、Cloudflare 52x、`server_error` | 每秒重发一次，最多 `transient_budget_s`（默认 120 秒），之后把错误交给 Codex |
+| 其他 | 额度用完（`usage_limit_reached`）、上下文太长、请求无效 | 直接交给 Codex |
+
+几个细节：
+
+- **只看错误对象本身**：判断时只看错误对象里的 `code`、`type`、`message`，不扫整段回复。服务器会把对话内容原样带回来，如果对话里正好提到 "at capacity"，不会被误判成满载。
+- **开始输出后不再重试**：已经转发给 Codex 的内容收不回来，这时再出错就原样交给 Codex。
+- **按 Esc 会停**：Codex 断开（按了 Esc 或者退出），中转马上停止重发，不会在后台浪费额度。
+- **WebSocket 一律回 426**：Codex 会在这个会话里改用 HTTPS。每个 HTTPS 请求都是完整的，可以安全重发。代价是每一步都要上传整段对话。
+- **Codex 不会自己放弃**：Codex 等待回复头时没有超时，所以中转可以一直重发，Codex 只会觉得在等。
 
 ## 设置
 
-`relay.json`，保存后立刻生效，不用重启中转：
+`relay.json` 保存后立刻生效，不用重启：
 
 ```json
 {
   "retry_delay_s": 0.5,
-  "retry_budget_s": 999999999
+  "retry_budget_s": 999999999,
+  "transient_budget_s": 120,
+  "proxy": ""
 }
 ```
 
-- `retry_delay_s`：被拒后隔多少秒重发。
-- `retry_budget_s`：同一个请求最多连续重发多少秒，超过后把错误交还给 Codex，由它自己重试。设很大就是不限时。
-
-这些环境变量可以覆盖默认值，主要用于测试：
-
-| 变量 | 作用 |
-|---|---|
-| `CODEX_RELAY_UPSTREAM` | 上游地址 |
-| `CODEX_RELAY_PORT` | 中转端口 |
-| `CODEX_RELAY_DELAY` | 默认重发间隔 |
-| `CODEX_RELAY_BUDGET` | 默认重发时限 |
-| `CODEX_RELAY_SETTINGS` | 设置文件路径 |
-| `CODEX_RELAY_LOG` | 日志文件路径 |
+- `retry_delay_s`：满载被拒后隔多少秒重发。
+- `retry_budget_s`：同一个请求最多连续重发多少秒，超过后把错误交还给 Codex。设很大就是不限时。
+- `transient_budget_s`：临时故障最多重试多少秒。
+- `proxy`：留空表示用系统代理（先看环境变量 `HTTPS_PROXY`，再看 Windows 代理设置）。也可以直接写，例如 `"http://127.0.0.1:7897"`。
 
 ## 查看状态
 
-- 日志：`relay.log`。只记时间、尝试次数、请求大小、等待时间和 token 数，不记请求内容、请求头和令牌。
-  - 一直出现 `capacity, retry` 说明还在重发。
-  - 出现 `-> streaming` 说明请求已被接受，开始输出。
-- 状态接口：`http://127.0.0.1:18765/__relay/status`，返回正在处理的请求数和当前设置。要更新中转时，等 `active` 为 0 再结束旧进程，就不会打断正在跑的 Codex。
+- **状态页** http://127.0.0.1:18765/__relay/ ，每 3 秒刷新。能看到各客户端的请求数、被拒次数、重发后成功的次数，以及最近的请求（来自哪个客户端、实际用的模型、试了几次、等了多久）。
+- **JSON 接口** http://127.0.0.1:18765/__relay/status
+- **日志** `relay.log`，超过 5 MB 自动轮换。
+  - 每行带客户端标记：`codex_cli_rs` 是命令行，`codex_exec` 是 `codex exec`，桌面端和 VS Code 有各自的标记。
+  - 一直出现 `capacity, retry` 说明还在重发；出现 `-> streaming` 说明请求已被接受，开始输出。
+  - 只记时间、尝试次数、请求大小、等待时间、模型名和 token 数，不记请求内容、请求头和令牌。
+- **控制**：`POST /__relay/restart` 或 `POST /__relay/stop`，需要带请求头 `X-Relay-Control: 1`。中转会等没有请求在跑时再退出；restart 之后守护进程马上拉起新进程。
+
+## 局限
+
+- **中转没运行，所有 Codex 都连不上**：因为 `config.toml` 指向了中转。守护进程和开机自启就是为了防这个；`codexr` 会自动启动中转。实在不行就运行 `uninstall.ps1`。
+- **每一步都要上传整段对话**：改用 HTTPS 后没有增量上传。对话很长时每一步都慢，开新对话或 `/compact` 会明显变快。
+- **用 WebSocket 的其他功能连不上**：比如实时语音，走中转时会收到 426。
+- **只能解决被拒，不能变出算力**：重发只是替你反复排队。服务器那边每次被拒前也要花 10–15 秒，这段时间省不掉。
 
 ## 测试
 
@@ -77,17 +111,19 @@ codexr --dangerously-bypass-approvals-and-sandbox
 python tests/run_tests.py
 ```
 
-测试会启动一个假的上游和一个中转，覆盖以下情况：
+测试会启动一个假的上游、一个中转和一个守护进程。不联网，也不需要真实账号。覆盖以下情况：
 
-- 满载后重发成功
-- 回复里没有 content-type 的 SSE 满载
-- 超过时限后把错误交还给 Codex
+- 各种满载拒绝和临时故障的重发
+- 对话内容里出现关键词时不误判
+- 额度用完直接交还
+- 时限用完后交还
+- 开始输出后不再重试
+- 按 Esc 后停止重发
 - WebSocket 返回 426
+- 状态页
+- 设置热更新
+- 守护进程：崩溃后拉起、平滑重启、停止、只允许一个实例
 
-测试不联网，也不需要真实账号。
+## 参考
 
-## 卸载
-
-1. 结束 `relay.py` 进程。
-2. 删除 `%USERPROFILE%\.codex-retry` 文件夹。
-3. 删除 `%APPDATA%\npm\codexr.ps1` 和 `codexr.cmd`。
+借鉴了 [NewBeeM4n/codex-overload-fix](https://github.com/NewBeeM4n/codex-overload-fix) 的几个思路：识别更多满载错误码、改 `config.toml` 让桌面端也走中转、本地状态面板。

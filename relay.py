@@ -1,49 +1,86 @@
-"""Local relay for Codex: retry "model at capacity" rejections quickly instead of
-waiting the 5-6 minutes the server asks for.
+"""codex-retry-relay: re-send Codex "model at capacity" rejections in seconds.
 
-Codex (ChatGPT login) is pointed here with
-    -c openai_base_url="http://127.0.0.1:18765/backend-api/codex"
-Every request is forwarded unchanged to https://chatgpt.com through the system
-proxy (HTTPS_PROXY). When the upstream answer is a capacity rejection
-(server_is_overloaded / policy_capacity_unavailable), the relay waits retry_delay_s
-and sends the same request again, for up to retry_budget_s seconds per Codex request.
-After that the rejection is passed through and Codex falls back to its own retry.
-Both values are read from relay.json next to this file and reloaded when it changes.
-Codex has no timeout while waiting for response headers, so a large budget is safe.
+Codex with a ChatGPT login (CLI, desktop app and VS Code extension alike) is pointed here
+with the top-level config.toml key
 
-WebSocket upgrades are answered with 426 so Codex switches that session to HTTPS,
-where each request is self-contained and can be safely re-sent.
+    openai_base_url = "http://127.0.0.1:18765/backend-api/codex"
+
+or with `-c openai_base_url=...` on the command line. Every request is forwarded unchanged
+to https://chatgpt.com (through the system proxy unless relay.json sets one). Before any
+model output has been passed on, the relay sorts the upstream answer into one of:
+
+* capacity rejection (server_is_overloaded, queue_full, ...): re-send after retry_delay_s,
+  for up to retry_budget_s per request (default: no limit);
+* transient failure (network error, 5xx/52x without a recognised error): re-send for up to
+  transient_budget_s, then pass the error on;
+* anything else (usage limit, invalid request, ...): pass it on at once.
+
+Only the error object of an error event is inspected, never the echoed conversation, so a
+chat that merely mentions "at capacity" is not mistaken for a rejection. Once output has
+started nothing is retried. WebSocket upgrades get 426, so Codex falls back to HTTPS, where
+each request is self-contained and safe to re-send. If Codex goes away (Esc, exit) the
+relay stops retrying.
+
+`relay.py --supervise` keeps the relay alive: it restarts it after a crash or a hang, and
+after POST /__relay/restart (sent by install.ps1 after an upgrade; the relay first waits
+until no request is in flight). Status: GET /__relay/status (JSON) or /__relay/ (page).
 
 Nothing here logs request bodies, headers or tokens.
 """
+import collections
+import html
 import http.server
 import itertools
 import json
 import os
-import random
 import re
 import select
 import socket
 import socketserver
+import subprocess
 import sys
 import threading
 import time
+import urllib.request
 
 import requests
 
+NAME = "codex-retry-relay"
+VERSION = "2.0.0"
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+HOME = os.environ.get("CODEX_RELAY_HOME", HERE)
 UPSTREAM = os.environ.get("CODEX_RELAY_UPSTREAM", "https://chatgpt.com").rstrip("/")
 HOST = "127.0.0.1"
 PORT = int(os.environ.get("CODEX_RELAY_PORT", "18765"))
-RETRY_BUDGET = float(os.environ.get("CODEX_RELAY_BUDGET", "240"))
-RETRY_DELAY = float(os.environ.get("CODEX_RELAY_DELAY", "1"))
-SETTINGS_PATH = os.environ.get(
-    "CODEX_RELAY_SETTINGS", os.path.join(os.path.dirname(os.path.abspath(__file__)), "relay.json")
-)
-LOG_PATH = os.environ.get(
-    "CODEX_RELAY_LOG", os.path.join(os.path.dirname(os.path.abspath(__file__)), "relay.log")
-)
+SETTINGS_PATH = os.environ.get("CODEX_RELAY_SETTINGS", os.path.join(HOME, "relay.json"))
+LOG_PATH = os.environ.get("CODEX_RELAY_LOG", os.path.join(HOME, "relay.log"))
+LOCK_PATH = os.path.join(HOME, "supervisor.lock")
+PID_PATH = os.path.join(HOME, "supervisor.pid")
 
-OVERLOAD_MARKERS = (b"server_is_overloaded", b"policy_capacity_unavailable", b"at capacity")
+DEFAULTS = {
+    "retry_delay_s": float(os.environ.get("CODEX_RELAY_DELAY", "0.5")),
+    "retry_budget_s": float(os.environ.get("CODEX_RELAY_BUDGET", "999999999")),
+    "transient_budget_s": float(os.environ.get("CODEX_RELAY_TRANSIENT_BUDGET", "120")),
+    "proxy": os.environ.get("CODEX_RELAY_PROXY", ""),
+    "log_max_mb": 5.0,
+    "max_preamble_mb": 16.0,
+}
+
+EXIT_STOP, EXIT_RESTART, EXIT_PORT_BUSY = 10, 11, 12
+SUPERVISED = os.environ.get("CODEX_RELAY_SUPERVISED") == "1"
+
+# Matched against an error object's code/type/message only (lower-cased).
+OVERLOAD_WORDS = (
+    "server_is_overloaded", "server_overloaded", "policy_capacity_unavailable", "flex_unavailable",
+    "queue_full", "at capacity", "currently overloaded",
+)
+TRANSIENT_WORDS = (
+    "service_unavailable", "server_error", "internal_error", "internal server error", "bad gateway",
+    "gateway timeout", "temporarily unavailable",
+)
+TRANSIENT_STATUS = {500, 502, 503, 504, 520, 521, 522, 523, 524, 529}
+
 # Buffer SSE events until the model actually starts producing output (or the response ends);
 # capacity failures can arrive after several metadata events.
 CONTENT_PREFIXES = (
@@ -52,9 +89,6 @@ CONTENT_PREFIXES = (
 )
 TERMINAL_EVENTS = {"response.completed", "response.incomplete", "response.failed", "error", "response.done"}
 
-
-def is_decisive(etype):
-    return bool(etype) and (etype in TERMINAL_EVENTS or etype.startswith(CONTENT_PREFIXES))
 HOP_BY_HOP = {
     "connection", "keep-alive", "proxy-authenticate", "proxy-authorization", "te",
     "trailer", "trailers", "transfer-encoding", "upgrade", "host", "content-length",
@@ -62,15 +96,66 @@ HOP_BY_HOP = {
 }
 DROP_RESPONSE = HOP_BY_HOP | {"content-encoding", "set-cookie", "alt-svc"}
 
+
+def secs(v):
+    return "unlimited" if v >= 1e6 else f"{v:g}s"
+
+
+def is_decisive(etype):
+    return bool(etype) and (etype in TERMINAL_EVENTS or etype.startswith(CONTENT_PREFIXES))
+
+
+# ---------------------------------------------------------------- settings and logging
+
+_settings_cache = {"mtime": None, "data": {}}
+_settings_lock = threading.Lock()
+
+
+def setting(name):
+    """relay.json is re-read whenever it changes, so settings apply without a restart."""
+    default = DEFAULTS[name]
+    with _settings_lock:
+        try:
+            m = os.path.getmtime(SETTINGS_PATH)
+            if m != _settings_cache["mtime"]:
+                with open(SETTINGS_PATH, encoding="utf-8") as f:
+                    data = json.load(f)
+                _settings_cache["data"] = data if isinstance(data, dict) else {}
+                _settings_cache["mtime"] = m
+        except (OSError, ValueError):
+            _settings_cache["data"], _settings_cache["mtime"] = {}, None
+        value = _settings_cache["data"].get(name, default)
+    if value is None:
+        return default
+    try:
+        return type(default)(value)
+    except (TypeError, ValueError):
+        return default
+
+
 _log_lock = threading.Lock()
-_local = threading.local()
+_log_count = [0]
 
 
 def log(msg):
-    line = time.strftime("%m-%d %H:%M:%S ") + msg
+    line = time.strftime("%m-%d %H:%M:%S ") + msg + "\n"
     with _log_lock:
-        with open(LOG_PATH, "a", encoding="utf-8") as f:
-            f.write(line + "\n")
+        try:
+            _log_count[0] += 1
+            if _log_count[0] % 200 == 1 and os.path.getsize(LOG_PATH) > setting("log_max_mb") * 1048576:
+                os.replace(LOG_PATH, LOG_PATH + ".1")
+        except OSError:
+            pass
+        try:
+            with open(LOG_PATH, "a", encoding="utf-8") as f:
+                f.write(line)
+        except OSError:
+            pass
+
+
+# ---------------------------------------------------------------- state and statistics
+
+_local = threading.local()
 
 
 def session():
@@ -81,56 +166,79 @@ def session():
     return s
 
 
-_settings_cache = {"mtime": None, "data": {}}
-
-
-def setting(name, default):
-    """Read relay.json on demand so retry_delay_s / retry_budget_s can change without a restart."""
-    try:
-        m = os.path.getmtime(SETTINGS_PATH)
-        if m != _settings_cache["mtime"]:
-            with open(SETTINGS_PATH, encoding="utf-8") as f:
-                _settings_cache["data"] = json.load(f)
-            _settings_cache["mtime"] = m
-        return float(_settings_cache["data"].get(name, default))
-    except (OSError, ValueError, TypeError):
-        return default
-
-
-def retry_delay(attempt):
-    return setting("retry_delay_s", RETRY_DELAY)
-
-
-def retry_budget():
-    return setting("retry_budget_s", RETRY_BUDGET)
+def proxies():
+    p = setting("proxy").strip()
+    return {"http": p, "https": p} if p else None
 
 
 ACTIVE = {"n": 0}
-_active_lock = threading.Lock()
+DRAIN = {"code": None}
+STARTED = time.time()
+_stats_lock = threading.Lock()
+STATS = collections.OrderedDict(
+    requests=0, ok=0, ok_after_retry=0, capacity_rejections=0, transient_retries=0,
+    gave_up=0, errors_passed=0, client_cancelled=0, late_capacity=0,
+)
+CLIENTS = collections.Counter()
+RECENT = collections.deque(maxlen=60)
 
 
 def active(delta):
-    with _active_lock:
+    with _stats_lock:
         ACTIVE["n"] += delta
 
 
-def is_overload(data: bytes) -> bool:
-    return any(m in data for m in OVERLOAD_MARKERS)
+def stat(key, n=1):
+    with _stats_lock:
+        STATS[key] += n
 
+
+def client_tag(headers):
+    """Which Codex sent the request (the `originator` header, e.g. codex_cli_rs)."""
+    raw = headers.get("originator") or headers.get("User-Agent", "").split("/")[0] or "?"
+    return re.sub(r"[^A-Za-z0-9_. -]", "", raw)[:32] or "?"
+
+
+# ---------------------------------------------------------------- classifying answers
 
 class UpstreamResult:
-    def __init__(self, resp, prebuf, chunks, overload, sse, seen=None):
-        self.resp, self.prebuf, self.chunks, self.overload, self.sse = resp, prebuf, chunks, overload, sse
+    def __init__(self, resp, prebuf, chunks, kind, sse, seen=None, model=None):
+        self.resp, self.prebuf, self.chunks, self.kind, self.sse = resp, prebuf, chunks, kind, sse
         self.seen = seen or []
+        self.model = model
+
+
+def event_error(o):
+    err = o.get("error")
+    if not isinstance(err, dict):
+        r = o.get("response")
+        err = r.get("error") if isinstance(r, dict) else None
+    return err if isinstance(err, dict) else None
+
+
+def error_kind(err):
+    """overload / transient / final for an error object; None if there is none."""
+    if not isinstance(err, dict):
+        return None
+    text = " ".join(str(err.get(k) or "") for k in ("code", "type", "message")).lower()
+    if any(w in text for w in OVERLOAD_WORDS):
+        return "overload"
+    if any(w in text for w in TRANSIENT_WORDS):
+        return "transient"
+    return "final"
 
 
 def describe(data: bytes) -> str:
     """Event type plus error code/message only (never content or headers)."""
     try:
         o = json.loads(data)
-        err = o.get("error") or (o.get("response") or {}).get("error")
-        t = o.get("type")
-        if isinstance(err, dict):
+        err = event_error(o) if isinstance(o, dict) else None
+        if err is None and isinstance(o, dict) and isinstance(o.get("error"), str):
+            err = {"message": o["error"]}
+        if err is None and isinstance(o, dict) and "detail" in o:
+            err = {"message": o["detail"]}
+        t = o.get("type") if isinstance(o, dict) else None
+        if err is not None:
             return f"{t}[{err.get('code') or err.get('type')}: {str(err.get('message'))[:80]}]"
         return str(t)
     except Exception:
@@ -138,8 +246,30 @@ def describe(data: bytes) -> str:
         return f"<{len(data)}B non-json {head!r}>"
 
 
+def body_kind(status, body: bytes):
+    """Kind of a complete (non-SSE) error answer."""
+    err = None
+    try:
+        o = json.loads(body)
+        if isinstance(o, dict):
+            err = o.get("error")
+            if isinstance(err, str):
+                err = {"message": err}
+            if err is None and "detail" in o:
+                err = {"message": str(o["detail"])}
+    except Exception:
+        pass
+    if isinstance(err, dict):
+        k = error_kind(err)
+        if k in ("overload", "transient"):
+            return k
+    elif any(w.encode() in body[:4096].lower() for w in OVERLOAD_WORDS):
+        return "overload"
+    return "transient" if status in TRANSIENT_STATUS else "final"
+
+
 def classify(resp):
-    """Read just enough of the upstream answer to tell a capacity rejection from a real one."""
+    """Read just enough of the upstream answer to tell a rejection from a real answer."""
     ctype = resp.headers.get("content-type", "")
     chunks = resp.iter_content(chunk_size=None)
     first = b""
@@ -149,9 +279,11 @@ def classify(resp):
     if resp.status_code == 200 and (
         "text/event-stream" in ctype or first.lstrip().startswith((b"event:", b"data:", b":"))
     ):
+        limit = setting("max_preamble_mb") * 1048576
         buf = b""
         pending = b""
         seen = []
+        model = None
         for chunk in itertools.chain([first] if first else [], chunks):
             buf += chunk
             pending += chunk
@@ -166,24 +298,36 @@ def classify(resp):
                 for l in event.split(b"\n"):
                     if l.startswith(b"event:"):
                         etype = l[6:].strip().decode("utf-8", "replace")
-                has_error = False
+                o = None
                 if data:
                     try:
                         o = json.loads(data)
-                        etype = o.get("type", etype)
-                        has_error = bool(o.get("error") or (o.get("response") or {}).get("error"))
                     except Exception:
-                        has_error = etype is None
+                        o = None
+                err = None
+                if isinstance(o, dict):
+                    etype = o.get("type", etype)
+                    err = event_error(o)
+                    if etype == "response.created" and model is None:
+                        model = (o.get("response") or {}).get("model")
                 seen.append(describe(data) if data else str(etype))
-                if (has_error or etype in ("response.failed", "error")) and is_overload(data):
-                    return UpstreamResult(resp, buf, None, True, True, seen)
-                if not is_decisive(etype):
-                    continue
-                return UpstreamResult(resp, buf, chunks, False, True, seen)
-        return UpstreamResult(resp, buf, None, False, True, seen)  # stream ended during preamble
+                if err is not None or etype in ("response.failed", "error"):
+                    k = error_kind(err)
+                    if k in ("overload", "transient"):
+                        return UpstreamResult(resp, buf, None, k, True, seen, model)
+                elif o is None and data and len(data) < 4096 and any(
+                    w.encode() in data.lower() for w in OVERLOAD_WORDS
+                ):
+                    return UpstreamResult(resp, buf, None, "overload", True, seen, model)
+                if is_decisive(etype):
+                    return UpstreamResult(resp, buf, chunks, "ok", True, seen, model)
+            if len(buf) > limit:
+                seen.append(f"<preamble over {limit / 1048576:.0f} MB, passing on>")
+                return UpstreamResult(resp, buf, chunks, "ok", True, seen, model)
+        return UpstreamResult(resp, buf, None, "ok", True, seen, model)  # stream ended during preamble
     body = first + b"".join(chunks)
-    overload = resp.status_code in (429, 500, 502, 503, 529) and is_overload(body)
-    return UpstreamResult(resp, body, None, overload, False, [f"{ctype or 'no-ctype'} {describe(body)}"])
+    kind = "ok" if resp.status_code < 400 else body_kind(resp.status_code, body)
+    return UpstreamResult(resp, body, None, kind, False, [f"{ctype or 'no-ctype'} {describe(body)}"])
 
 
 def usage_summary(tail: bytes) -> str:
@@ -192,19 +336,26 @@ def usage_summary(tail: bytes) -> str:
     if i < 0:
         return "no usage"
     seg = tail[i:i + 2000]
+
     def num(key):
         m = re.search(rb'"' + key + rb'"\s*:\s*(\d+)', seg)
         return int(m.group(1)) if m else None
+
     inp, cached, out, reas = num(b"input_tokens"), num(b"cached_tokens"), num(b"output_tokens"), num(b"reasoning_tokens")
     return f"in {inp} cached {cached} out {out} reasoning {reas}"
 
 
+# ---------------------------------------------------------------- HTTP handler
+
 class Handler(http.server.BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
-    server_version = "codex-retry-relay"
+    server_version = NAME
 
     def log_message(self, *args):
         pass
+
+    def tag(self):
+        return f"{self.command} {self.path.split('?')[0]} [{getattr(self, 'client', '?')}]"
 
     def client_gone(self):
         try:
@@ -214,6 +365,17 @@ class Handler(http.server.BaseHTTPRequestHandler):
         except OSError:
             return True
         return False
+
+    def wait_or_gone(self, delay):
+        """Sleep `delay` seconds; False as soon as Codex has disconnected."""
+        end = time.time() + delay
+        while True:
+            if self.client_gone():
+                return False
+            left = end - time.time()
+            if left <= 0:
+                return True
+            time.sleep(min(0.25, left))
 
     def read_body(self):
         if "chunked" in self.headers.get("Transfer-Encoding", "").lower():
@@ -228,21 +390,51 @@ class Handler(http.server.BaseHTTPRequestHandler):
         n = int(self.headers.get("Content-Length") or 0)
         return self.rfile.read(n) if n else b""
 
+    def send_bytes(self, status, body, ctype="application/json"):
+        self.send_response(status)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        self.wfile.write(body)
+
     def handle_any(self):
-        if self.path == "/__relay/status":
-            b = json.dumps({"active": ACTIVE["n"], "pid": os.getpid(),
-                            "retry_delay_s": retry_delay(1), "retry_budget_s": retry_budget()}).encode()
-            self.send_response(200)
-            self.send_header("Content-Type", "application/json")
-            self.send_header("Content-Length", str(len(b)))
-            self.end_headers()
-            self.wfile.write(b)
+        if self.path.split("?")[0].startswith("/__relay"):
+            self.control()
             return
         active(+1)
         try:
             self.proxy_request()
         finally:
             active(-1)
+
+    # ---- status page and control
+
+    def control(self):
+        path = self.path.split("?")[0].rstrip("/")
+        if self.command == "GET" and path == "/__relay/status":
+            self.send_bytes(200, json.dumps(status(), indent=1).encode())
+        elif self.command == "GET" and path == "/__relay":
+            self.send_bytes(200, dashboard().encode("utf-8"), "text/html; charset=utf-8")
+        elif self.command == "POST" and path in ("/__relay/restart", "/__relay/stop"):
+            self.read_body()
+            if self.headers.get("X-Relay-Control") != "1":
+                self.send_bytes(403, b'{"error": "missing X-Relay-Control: 1"}')
+                return
+            code = EXIT_RESTART if path.endswith("restart") else EXIT_STOP
+            self.send_bytes(202, json.dumps({"draining": True, "active": ACTIVE["n"]}).encode())
+            begin_drain(self.server, code)
+        else:
+            self.send_bytes(404, b'{"error": "unknown relay endpoint"}')
+
+    # ---- proxying
+
+    def relay_error(self, status, code, message):
+        body = json.dumps({"error": {"type": "relay_error", "code": code, "message": f"{NAME}: {message}"}}).encode()
+        try:
+            self.send_bytes(status, body)
+        except OSError:
+            pass
 
     def proxy_request(self):
         if self.headers.get("Upgrade", "").lower() == "websocket":
@@ -253,57 +445,105 @@ class Handler(http.server.BaseHTTPRequestHandler):
             self.close_connection = True
             return
         body = self.read_body()
+        self.client = client_tag(self.headers)
         self.req_info = f"req {len(body) // 1024}KB {self.headers.get('Content-Encoding', 'plain')}"
         headers = {k: v for k, v in self.headers.items() if k.lower() not in HOP_BY_HOP}
         headers["Accept-Encoding"] = "gzip, deflate"
         url = UPSTREAM + self.path
-        retryable = self.command == "POST"
+        retry_overload = self.command == "POST"
+        retry_transient = self.command in ("POST", "GET")
+        stat("requests")
+        with _stats_lock:
+            CLIENTS[self.client] += 1
         start = time.time()
         attempt = 0
+        rejections = 0
+        transient_since = None
         while True:
             attempt += 1
+            result, err_name = None, None
+            t_send = time.time()
             try:
-                t_send = time.time()
                 resp = session().request(
-                    self.command, url, headers=headers, data=body or None,
+                    self.command, url, headers=headers, data=body or None, proxies=proxies(),
                     stream=True, timeout=(20, 600), allow_redirects=False,
                 )
                 self.hdr_s = time.time() - t_send
                 result = classify(resp)
                 self.first_s = time.time() - t_send
+                kind = result.kind
             except requests.RequestException as e:
-                if retryable and time.time() - start < retry_budget() and not self.client_gone():
-                    log(f"{self.command} {self.path} attempt {attempt}: network error {type(e).__name__}, retrying")
-                    time.sleep(retry_delay(attempt))
-                    continue
-                log(f"{self.command} {self.path} attempt {attempt}: network error {type(e).__name__}, giving up")
-                self.send_error(502, "relay upstream error")
-                return
-            if result.overload and retryable:
-                resp.close()
+                kind, err_name = "network", type(e).__name__
+            if result is not None and kind != "ok" and kind != "final":
+                result.resp.close()
+
+            if kind == "overload" and retry_overload:
+                rejections += 1
+                stat("capacity_rejections")
+                transient_since = None
                 elapsed = time.time() - start
-                if self.client_gone():
-                    log(f"{self.command} {self.path} attempt {attempt}: capacity; client went away, stopping")
-                    self.close_connection = True
-                    return
-                budget = retry_budget()
+                budget = setting("retry_budget_s")
                 if elapsed < budget:
-                    delay = min(retry_delay(attempt), max(budget - elapsed, 0.5))
-                    shape = f" {result.seen[:4]}" if attempt == 1 else ""
-                    log(f"{self.command} {self.path} attempt {attempt}: capacity, retry in {delay:.0f}s{shape}")
-                    time.sleep(delay)
+                    delay = min(setting("retry_delay_s"), max(budget - elapsed, 0.1))
+                    shape = f" {result.seen[:4]}" if rejections == 1 else ""
+                    log(f"{self.tag()} attempt {attempt}: capacity, retry in {round(delay, 2):g}s{shape}")
+                    if not self.wait_or_gone(delay):
+                        self.cancelled(attempt, start)
+                        return
                     continue
-                log(f"{self.command} {self.path} attempt {attempt}: capacity, budget used ({elapsed:.0f}s), passing to Codex")
+                log(f"{self.tag()} attempt {attempt}: capacity, budget used ({elapsed:.0f}s), passing to Codex")
+                stat("gave_up")
+            elif kind in ("transient", "network"):
+                now = time.time()
+                transient_since = transient_since or now
+                what = f"network error {err_name}" if kind == "network" else f"{result.resp.status_code} {result.seen[:2]}"
+                if retry_transient:
+                    if now - transient_since < setting("transient_budget_s"):
+                        stat("transient_retries")
+                        delay = max(setting("retry_delay_s"), 1.0)
+                        log(f"{self.tag()} attempt {attempt}: {what}, retry in {delay:g}s")
+                        if not self.wait_or_gone(delay):
+                            self.cancelled(attempt, start)
+                            return
+                        continue
+                    log(f"{self.tag()} attempt {attempt}: {what}, giving up after {now - transient_since:.0f}s")
+                    stat("gave_up")
+                if kind == "network":
+                    self.record("unreachable", attempt, start, None)
+                    self.relay_error(502, "upstream_unreachable", f"could not reach {UPSTREAM} ({err_name}); check the proxy")
+                    return
             break
         self.forward(result, attempt, time.time() - start)
 
+    def cancelled(self, attempt, start):
+        log(f"{self.tag()} attempt {attempt}: Codex went away, stopping")
+        stat("client_cancelled")
+        self.record("cancelled", attempt, start, None)
+        self.close_connection = True
+
+    def record(self, outcome, attempt, start, model):
+        with _stats_lock:
+            RECENT.appendleft({
+                "time": time.strftime("%H:%M:%S"), "client": getattr(self, "client", "?"),
+                "path": self.path.split("?")[0], "outcome": outcome, "attempts": attempt,
+                "wait_s": round(time.time() - start, 1), "model": model or "",
+            })
+
     def forward(self, result, attempt, elapsed):
         resp = result.resp
-        self.send_response(resp.status_code)
+        status_code = resp.status_code
+        self.send_response(status_code)
         for k, v in resp.headers.items():
             if k.lower() not in DROP_RESPONSE:
                 self.send_header(k, v)
-        tag = "capacity" if result.overload else resp.status_code
+        tag = {"overload": "capacity", "transient": f"{status_code} transient"}.get(result.kind, status_code)
+        outcome = "ok" if status_code < 400 and result.kind == "ok" else str(tag)
+        if outcome == "ok":
+            stat("ok")
+            if attempt > 1:
+                stat("ok_after_retry")
+        else:
+            stat("errors_passed")
         if result.chunks is None:
             self.send_header("Content-Length", str(len(result.prebuf)))
             self.end_headers()
@@ -312,33 +552,37 @@ class Handler(http.server.BaseHTTPRequestHandler):
             except OSError:
                 pass
             resp.close()
-            if self.command == "POST" or attempt > 1:
-                log(f"{self.command} {self.path} -> {tag} after {attempt} attempt(s), {elapsed:.0f}s; events {result.seen[:6]}")
+            if self.command == "POST" or attempt > 1 or outcome != "ok":
+                log(f"{self.tag()} -> {tag} after {attempt} attempt(s), {elapsed:.0f}s; events {result.seen[:6]}")
+            self.record(outcome, attempt, time.time() - elapsed, result.model)
             return
         self.send_header("Transfer-Encoding", "chunked")
         self.end_headers()
-        log(f"{self.command} {self.path} -> streaming ({tag}) after {attempt} attempt(s), {elapsed:.0f}s; "
-            f"{getattr(self, 'req_info', '')}, last try headers {getattr(self, 'hdr_s', 0):.1f}s first output {getattr(self, 'first_s', 0):.1f}s; events {result.seen[:8]}")
+        log(f"{self.tag()} -> streaming ({tag}) after {attempt} attempt(s), {elapsed:.0f}s; model {result.model}; "
+            f"{getattr(self, 'req_info', '')}, last try headers {getattr(self, 'hdr_s', 0):.1f}s "
+            f"first output {getattr(self, 'first_s', 0):.1f}s; events {result.seen[:8]}")
+        self.record(outcome, attempt, time.time() - elapsed, result.model)
         t_stream = time.time()
         tail = result.prebuf[-262144:]
         try:
-            for data in [result.prebuf] if result.prebuf else []:
-                self.wfile.write(b"%x\r\n%s\r\n" % (len(data), data))
+            if result.prebuf:
+                self.wfile.write(b"%x\r\n%s\r\n" % (len(result.prebuf), result.prebuf))
             late = False
             for data in result.chunks:
                 if data:
-                    if not late and b"server_is_overloaded" in data:
+                    if not late and b'"error"' in data and any(w.encode() in data for w in OVERLOAD_WORDS[:2]):
                         late = True
-                        log(f"{self.command} {self.path}: capacity error arrived after output started; passed to Codex")
+                        stat("late_capacity")
+                        log(f"{self.tag()}: capacity error arrived after output started; passed to Codex")
                     self.wfile.write(b"%x\r\n%s\r\n" % (len(data), data))
                     tail = (tail + data)[-262144:]
             self.wfile.write(b"0\r\n\r\n")
-            log(f"{self.command} {self.path}: stream done in {time.time() - t_stream:.0f}s; {usage_summary(tail)}")
+            log(f"{self.tag()}: stream done in {time.time() - t_stream:.0f}s; {usage_summary(tail)}")
         except OSError:
-            log(f"{self.command} {self.path}: client closed during stream")
+            log(f"{self.tag()}: client closed during stream")
             self.close_connection = True
         except requests.RequestException as e:
-            log(f"{self.command} {self.path}: upstream broke during stream ({type(e).__name__})")
+            log(f"{self.tag()}: upstream broke during stream ({type(e).__name__})")
             self.close_connection = True
         finally:
             resp.close()
@@ -346,19 +590,179 @@ class Handler(http.server.BaseHTTPRequestHandler):
     do_GET = do_POST = do_PUT = do_PATCH = do_DELETE = handle_any
 
 
+# ---------------------------------------------------------------- status, page, draining
+
+def status():
+    with _stats_lock:
+        stats, clients, recent = dict(STATS), dict(CLIENTS), list(RECENT)[:20]
+    return {
+        "name": NAME, "version": VERSION, "pid": os.getpid(), "port": PORT, "upstream": UPSTREAM,
+        "supervised": SUPERVISED, "supervisor_pid": int(os.environ.get("CODEX_RELAY_SUPERVISOR_PID") or 0) or None,
+        "started": time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(STARTED)),
+        "uptime_s": int(time.time() - STARTED), "active": ACTIVE["n"], "draining": DRAIN["code"] is not None,
+        "retry_delay_s": setting("retry_delay_s"), "retry_budget_s": setting("retry_budget_s"),
+        "transient_budget_s": setting("transient_budget_s"),
+        "proxy": "relay.json" if setting("proxy").strip() else "system",
+        "stats": stats, "clients": clients, "recent": recent,
+    }
+
+
+def dashboard():
+    s = status()
+    e = html.escape
+    rows = "".join(
+        f"<tr><td>{e(r['time'])}</td><td>{e(r['client'])}</td><td>{e(r['path'])}</td><td>{e(str(r['model']))}</td>"
+        f"<td class={'ok' if r['outcome'] == 'ok' else 'bad'}>{e(r['outcome'])}</td><td>{r['attempts']}</td><td>{r['wait_s']}</td></tr>"
+        for r in s["recent"]
+    ) or "<tr><td colspan=7>no requests yet</td></tr>"
+    stats = "".join(f"<tr><th>{e(k)}</th><td>{v}</td></tr>" for k, v in s["stats"].items())
+    clients = "".join(f"<tr><th>{e(k)}</th><td>{v}</td></tr>" for k, v in s["clients"].items()) or "<tr><td>none yet</td></tr>"
+    return f"""<!doctype html><html><head><meta charset="utf-8"><meta http-equiv="refresh" content="3">
+<title>{NAME}</title><style>
+body{{font:14px system-ui,sans-serif;margin:24px;color:#222}} table{{border-collapse:collapse;margin:8px 24px 16px 0}}
+td,th{{border-bottom:1px solid #ddd;padding:4px 10px;text-align:left}} .ok{{color:#176b2c}} .bad{{color:#a4161a}}
+.wrap{{display:flex;flex-wrap:wrap}} h1{{font-size:18px}} small{{color:#666}}</style></head><body>
+<h1>{NAME} {e(s['version'])}</h1>
+<small>pid {s['pid']} · supervised {s['supervised']} · up {s['uptime_s'] // 60} min · active {s['active']} ·
+retry every {s['retry_delay_s']:g}s · capacity budget {secs(s['retry_budget_s'])} · transient budget {secs(s['transient_budget_s'])} ·
+proxy {e(s['proxy'])} · refreshes every 3 s</small>
+<div class=wrap><table>{stats}</table><table><tr><th colspan=2>requests by client</th></tr>{clients}</table></div>
+<table><tr><th>time</th><th>client</th><th>path</th><th>model</th><th>outcome</th><th>attempts</th><th>seconds</th></tr>{rows}</table>
+</body></html>"""
+
+
+def begin_drain(server, code):
+    """Exit once no request is in flight; the supervisor restarts us (or stops, for EXIT_STOP)."""
+    if DRAIN["code"] is not None:
+        return
+    DRAIN["code"] = code
+
+    def run():
+        while ACTIVE["n"] > 0:
+            time.sleep(0.1)
+        server.shutdown()
+        time.sleep(0.2)
+        while ACTIVE["n"] > 0:
+            time.sleep(0.1)
+        log(f"relay {os.getpid()} exiting for {'restart' if code == EXIT_RESTART else 'stop'}")
+        os._exit(code)
+
+    threading.Thread(target=run, daemon=True).start()
+
+
 class Server(socketserver.ThreadingMixIn, http.server.HTTPServer):
     daemon_threads = True
     allow_reuse_address = False
 
+    def server_bind(self):
+        if hasattr(socket, "SO_EXCLUSIVEADDRUSE"):  # Windows: nobody else may bind this port meanwhile
+            self.socket.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+        super().server_bind()
+
+    def handle_error(self, request, client_address):
+        t, v = sys.exc_info()[:2]
+        if isinstance(v, (ConnectionResetError, ConnectionAbortedError, BrokenPipeError)):
+            return  # Codex closed an idle keep-alive connection
+        log(f"handler error: {t.__name__}: {str(v)[:200]}")
+
+
+# ---------------------------------------------------------------- supervisor
+
+def relay_healthy(timeout=5):
+    try:
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        with opener.open(f"http://{HOST}:{PORT}/__relay/status", timeout=timeout) as r:
+            return json.loads(r.read()).get("name") == NAME
+    except Exception:
+        return False
+
+
+def take_lock():
+    os.makedirs(HOME, exist_ok=True)
+    f = open(LOCK_PATH, "a+")
+    try:
+        if os.name == "nt":
+            import msvcrt
+            f.seek(0)
+            msvcrt.locking(f.fileno(), msvcrt.LK_NBLCK, 1)
+        else:
+            import fcntl
+            fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        f.close()
+        return None
+    return f
+
+
+def supervise():
+    lock = take_lock()
+    if lock is None:
+        return 0  # another supervisor is already running
+    with open(PID_PATH, "w") as f:
+        f.write(str(os.getpid()))
+    env = dict(os.environ, CODEX_RELAY_SUPERVISED="1", CODEX_RELAY_SUPERVISOR_PID=str(os.getpid()))
+    flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    log(f"supervisor {VERSION} started, pid {os.getpid()}")
+    backoff, busy_logged = 1.0, False
+    try:
+        while True:
+            t0 = time.time()
+            child = subprocess.Popen([sys.executable, "-I", os.path.abspath(__file__)], env=env, creationflags=flags)
+            failures = 0
+            while True:
+                try:
+                    code = child.wait(timeout=15)
+                    break
+                except subprocess.TimeoutExpired:
+                    pass
+                if time.time() - t0 < 20 or DRAIN["code"] is not None:
+                    continue
+                failures = 0 if relay_healthy() else failures + 1
+                if failures >= 3:
+                    log(f"supervisor: relay {child.pid} stopped answering, restarting it")
+                    child.kill()
+            if code == EXIT_STOP:
+                log("supervisor stopping")
+                return 0
+            if code == EXIT_RESTART:
+                backoff, busy_logged = 1.0, False
+                continue
+            if code == EXIT_PORT_BUSY:
+                if not busy_logged:
+                    log(f"supervisor: port {PORT} is in use, waiting for it to become free")
+                    busy_logged = True
+                time.sleep(0.3)
+                continue
+            busy_logged = False
+            if time.time() - t0 > 60:
+                backoff = 1.0
+            log(f"supervisor: relay exited with code {code}, restarting in {backoff:.0f}s")
+            time.sleep(backoff)
+            backoff = min(backoff * 2, 30)
+    finally:
+        try:
+            os.remove(PID_PATH)
+        except OSError:
+            pass
+
+
+# ---------------------------------------------------------------- main
 
 def main():
+    if "--supervise" in sys.argv[1:]:
+        sys.exit(supervise())
     try:
         srv = Server((HOST, PORT), Handler)
     except OSError as e:
-        print(f"port {PORT} busy: {e}", file=sys.stderr)
-        sys.exit(1)
-    log(f"relay started on {HOST}:{PORT} -> {UPSTREAM}, budget {retry_budget():.0f}s, delay {retry_delay(1):g}s, pid {os.getpid()}")
+        if not SUPERVISED:
+            log(f"port {PORT} busy ({e}); not starting")
+        sys.exit(EXIT_PORT_BUSY)
+    log(f"{NAME} {VERSION} started on {HOST}:{PORT} -> {UPSTREAM}, pid {os.getpid()}, supervised {SUPERVISED}; "
+        f"retry every {setting('retry_delay_s'):g}s, capacity budget {secs(setting('retry_budget_s'))}, "
+        f"transient budget {secs(setting('transient_budget_s'))}, proxy {'relay.json' if setting('proxy').strip() else 'system'}")
     srv.serve_forever()
+    while True:  # shutdown() was called by begin_drain, which will exit the process
+        time.sleep(1)
 
 
 if __name__ == "__main__":
