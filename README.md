@@ -21,7 +21,7 @@ Codex 命令行（ChatGPT 登录）碰到 "Selected model is at capacity" 时，
 ## 安装
 
 ```powershell
-git clone https://github.com/<你的用户名>/codex-retry-relay "$env:USERPROFILE\.codex-retry"
+git clone https://github.com/LiChuan3/codex-retry-relay "$env:USERPROFILE\.codex-retry"
 Copy-Item "$env:USERPROFILE\.codex-retry\shims\codexr.*" "$env:APPDATA\npm\"
 ```
 
