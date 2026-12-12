@@ -249,6 +249,22 @@ class RelayTest(unittest.TestCase):
         r = self.s.post("http://127.0.0.1:%d/__relay/stop" % RP)
         self.assertEqual(r.status_code, 403)
 
+    def test_statistics_cover_conversation_requests_only(self):
+        def st():
+            return self.s.get("http://127.0.0.1:%d/__relay/status" % RP).json()
+        before = st()
+        self.s.get(self.base + "/models", headers={"originator": "only_models"})
+        after = st()
+        self.assertEqual(after["stats"], before["stats"])
+        self.assertNotIn("only_models", after["clients"])
+        self.assertFalse([r for r in after["recent"] if not r["path"].endswith("/responses")])
+        self.s.post(self.base + "/responses?mode=counted", data=b'{"input":"hi"}', headers={"originator": "counted"})
+        after = st()
+        self.assertEqual(after["stats"]["requests"], before["stats"]["requests"] + 1)
+        self.assertEqual(after["stats"]["ok"], before["stats"]["ok"] + 1)
+        self.assertEqual(after["clients"]["counted"], 1)
+        self.assertEqual(after["recent"][0]["client"], "counted")
+
     def test_settings_file_hot_reload(self):
         path = os.path.join(self.home, "relay.json")
         with open(path, "w") as f:

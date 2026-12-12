@@ -29,7 +29,7 @@ powershell -ExecutionPolicy Bypass -File "$env:USERPROFILE\.codex-retry\install.
 - **VS Code**：运行 "Developer: Reload Window"。
 - **命令行**：新开的 `codex` 和 `codexr` 会话自动生效。
 
-装完可以打开状态页 http://127.0.0.1:18765/__relay/ ，确认三个客户端的请求都出现了。
+装完可以打开状态页 http://127.0.0.1:18765/__relay/ 。在每个客户端里发一条消息，确认它们都出现在页面上。
 
 可选参数：
 
@@ -104,7 +104,7 @@ powershell -ExecutionPolicy Bypass -File "$env:USERPROFILE\.codex-retry\uninstal
 
 ## 查看状态
 
-- **状态页** http://127.0.0.1:18765/__relay/ ，每 3 秒刷新。能看到各客户端的请求数、被拒次数、重发后成功的次数，以及最近的请求（来自哪个客户端、实际用的模型、试了几次、等了多久）。
+- **状态页** http://127.0.0.1:18765/__relay/ ，每 3 秒刷新。能看到各客户端的请求数、被拒次数、重发后成功的次数，以及最近的请求（来自哪个客户端、实际用的模型、试了几次、等了多久）。只统计对话请求（`/responses`）。Codex 每隔几分钟刷新一次模型列表（`/models`），这类请求照常转发，但不计入统计，也不显示。
 - **JSON 接口** http://127.0.0.1:18765/__relay/status
 - **日志** `relay.log`，超过 5 MB 自动轮换。
   - 每行带客户端标记：`codex_cli_rs` 是命令行，`codex_exec` 是 `codex exec`，桌面端和 VS Code 有各自的标记。
@@ -136,7 +136,7 @@ python tests/run_tests.py
 - 按 Esc 后停止重发
 - 旧图片换成说明、新图片保留、多张新图拼成一张、拼图被拒后换回原图
 - WebSocket 返回 426
-- 状态页
+- 状态页，以及只统计对话请求
 - 设置热更新
 - 守护进程：崩溃后拉起、平滑重启、停止、只允许一个实例
 

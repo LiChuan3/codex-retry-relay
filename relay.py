@@ -23,7 +23,8 @@ relay stops retrying.
 
 `relay.py --supervise` keeps the relay alive: it restarts it after a crash or a hang, and
 after POST /__relay/restart (sent by install.ps1 after an upgrade; the relay first waits
-until no request is in flight). Status: GET /__relay/status (JSON) or /__relay/ (page).
+until no request is in flight). Status: GET /__relay/status (JSON) or /__relay/ (page); both
+cover conversation requests (/responses) only, not Codex's periodic model-list refresh.
 
 Pictures: on affected accounts the rejection rate climbs with the number of pictures in the
 conversation, up to almost every attempt with four or more, and Codex re-sends every old
@@ -55,7 +56,7 @@ import urllib.request
 import requests
 
 NAME = "codex-retry-relay"
-VERSION = "2.1.0"
+VERSION = "2.1.1"
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 HOME = os.environ.get("CODEX_RELAY_HOME", HERE)
@@ -596,6 +597,11 @@ class Handler(http.server.BaseHTTPRequestHandler):
         except OSError:
             pass
 
+    def count(self, key, n=1):
+        """Statistics cover conversation requests only; everything else is just forwarded."""
+        if self.conversation:
+            stat(key, n)
+
     def proxy_request(self):
         if self.headers.get("Upgrade", "").lower() == "websocket":
             self.send_response(426)
@@ -606,12 +612,13 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return
         body = self.read_body()
         self.client = client_tag(self.headers)
+        self.conversation = self.command == "POST" and "/responses" in self.path.split("?")[0]
         pics = None
-        if self.command == "POST" and "/responses" in self.path:
+        if self.conversation:
             pics = Pictures(body, self.headers.get("Content-Encoding", "").strip().lower())
             body = pics.body
             if pics.trimmed:
-                stat("old_images_trimmed", pics.trimmed)
+                self.count("old_images_trimmed", pics.trimmed)
         self.req_info = f"req {len(body) // 1024}KB {self.headers.get('Content-Encoding', 'plain')}"
         if pics and (pics.trimmed or pics.new):
             self.req_info += f", pictures: {pics.new} new, {pics.trimmed} old left out"
@@ -620,9 +627,10 @@ class Handler(http.server.BaseHTTPRequestHandler):
         url = UPSTREAM + self.path
         retry_overload = self.command == "POST"
         retry_transient = self.command in ("POST", "GET")
-        stat("requests")
-        with _stats_lock:
-            CLIENTS[self.client] += 1
+        self.count("requests")
+        if self.conversation:
+            with _stats_lock:
+                CLIENTS[self.client] += 1
         start = time.time()
         attempt = 0
         rejections = 0
@@ -653,7 +661,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
 
             if kind == "overload" and retry_overload:
                 rejections += 1
-                stat("capacity_rejections")
+                self.count("capacity_rejections")
                 transient_since = None
                 elapsed = time.time() - start
                 budget = setting("retry_budget_s")
@@ -668,19 +676,19 @@ class Handler(http.server.BaseHTTPRequestHandler):
                         sheet = pics.merged()
                         if sheet:
                             unmerged, body = body, sheet
-                            stat("image_sheets_sent")
+                            self.count("image_sheets_sent")
                             self.req_info += ", sent as one sheet"
                             log(f"{self.tag()}: {pics.new} new pictures combined into one sheet")
                     continue
                 log(f"{self.tag()} attempt {attempt}: capacity, budget used ({elapsed:.0f}s), passing to Codex")
-                stat("gave_up")
+                self.count("gave_up")
             elif kind in ("transient", "network"):
                 now = time.time()
                 transient_since = transient_since or now
                 what = f"network error {err_name}" if kind == "network" else f"{result.resp.status_code} {result.seen[:2]}"
                 if retry_transient:
                     if now - transient_since < setting("transient_budget_s"):
-                        stat("transient_retries")
+                        self.count("transient_retries")
                         delay = max(setting("retry_delay_s"), 1.0)
                         log(f"{self.tag()} attempt {attempt}: {what}, retry in {delay:g}s")
                         if not self.wait_or_gone(delay):
@@ -688,7 +696,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
                             return
                         continue
                     log(f"{self.tag()} attempt {attempt}: {what}, giving up after {now - transient_since:.0f}s")
-                    stat("gave_up")
+                    self.count("gave_up")
                 if kind == "network":
                     self.record("unreachable", attempt, start, None)
                     self.relay_error(502, "upstream_unreachable", f"could not reach {UPSTREAM} ({err_name}); check the proxy")
@@ -698,11 +706,13 @@ class Handler(http.server.BaseHTTPRequestHandler):
 
     def cancelled(self, attempt, start):
         log(f"{self.tag()} attempt {attempt}: Codex went away, stopping")
-        stat("client_cancelled")
+        self.count("client_cancelled")
         self.record("cancelled", attempt, start, None)
         self.close_connection = True
 
     def record(self, outcome, attempt, start, model):
+        if not self.conversation:
+            return
         with _stats_lock:
             RECENT.appendleft({
                 "time": time.strftime("%H:%M:%S"), "client": getattr(self, "client", "?"),
@@ -720,11 +730,11 @@ class Handler(http.server.BaseHTTPRequestHandler):
         tag = {"overload": "capacity", "transient": f"{status_code} transient"}.get(result.kind, status_code)
         outcome = "ok" if status_code < 400 and result.kind == "ok" else str(tag)
         if outcome == "ok":
-            stat("ok")
+            self.count("ok")
             if attempt > 1:
-                stat("ok_after_retry")
+                self.count("ok_after_retry")
         else:
-            stat("errors_passed")
+            self.count("errors_passed")
         if result.chunks is None:
             self.send_header("Content-Length", str(len(result.prebuf)))
             self.end_headers()
@@ -753,7 +763,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 if data:
                     if not late and b'"error"' in data and any(w.encode() in data for w in OVERLOAD_WORDS[:2]):
                         late = True
-                        stat("late_capacity")
+                        self.count("late_capacity")
                         log(f"{self.tag()}: capacity error arrived after output started; passed to Codex")
                     self.wfile.write(b"%x\r\n%s\r\n" % (len(data), data))
                     tail = (tail + data)[-262144:]
@@ -796,7 +806,7 @@ def dashboard():
         f"<tr><td>{e(r['time'])}</td><td>{e(r['client'])}</td><td>{e(r['path'])}</td><td>{e(str(r['model']))}</td>"
         f"<td class={'ok' if r['outcome'] == 'ok' else 'bad'}>{e(r['outcome'])}</td><td>{r['attempts']}</td><td>{r['wait_s']}</td></tr>"
         for r in s["recent"]
-    ) or "<tr><td colspan=7>no requests yet</td></tr>"
+    ) or "<tr><td colspan=7>no conversation requests yet</td></tr>"
     stats = "".join(f"<tr><th>{e(k)}</th><td>{v}</td></tr>" for k, v in s["stats"].items())
     clients = "".join(f"<tr><th>{e(k)}</th><td>{v}</td></tr>" for k, v in s["clients"].items()) or "<tr><td>none yet</td></tr>"
     return f"""<!doctype html><html><head><meta charset="utf-8"><meta http-equiv="refresh" content="3">
@@ -809,7 +819,7 @@ td,th{{border-bottom:1px solid #ddd;padding:4px 10px;text-align:left}} .ok{{colo
 retry every {s['retry_delay_s']:g}s · capacity budget {secs(s['retry_budget_s'])} · transient budget {secs(s['transient_budget_s'])} ·
 old pictures {'left out' if s['trim_old_images'] else 'kept'} ·
 proxy {e(s['proxy'])} · refreshes every 3 s</small>
-<div class=wrap><table>{stats}</table><table><tr><th colspan=2>requests by client</th></tr>{clients}</table></div>
+<div class=wrap><table>{stats}</table><table><tr><th colspan=2>conversation requests by client</th></tr>{clients}</table></div>
 <table><tr><th>time</th><th>client</th><th>path</th><th>model</th><th>outcome</th><th>attempts</th><th>seconds</th></tr>{rows}</table>
 </body></html>"""
 
