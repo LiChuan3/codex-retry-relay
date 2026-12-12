@@ -1,6 +1,8 @@
 {
-  "retry_delay_s": 0.5,
+  "retry_delay_s": 0.1,
   "retry_budget_s": 999999999,
   "transient_budget_s": 120,
-  "proxy": ""
+  "proxy": "",
+  "trim_old_images": true,
+  "merge_images_after": 3
 }

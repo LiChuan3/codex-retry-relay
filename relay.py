@@ -5,9 +5,9 @@ with the top-level config.toml key
 
     openai_base_url = "http://127.0.0.1:18765/backend-api/codex"
 
-or with `-c openai_base_url=...` on the command line. Every request is forwarded unchanged
-to https://chatgpt.com (through the system proxy unless relay.json sets one). Before any
-model output has been passed on, the relay sorts the upstream answer into one of:
+or with `-c openai_base_url=...` on the command line. Requests go to https://chatgpt.com
+(through the system proxy unless relay.json sets one), unchanged except for pictures, see
+below. Before any model output has been passed on, the relay sorts the upstream answer into:
 
 * capacity rejection (server_is_overloaded, queue_full, ...): re-send after retry_delay_s,
   for up to retry_budget_s per request (default: no limit);
@@ -25,11 +25,20 @@ relay stops retrying.
 after POST /__relay/restart (sent by install.ps1 after an upgrade; the relay first waits
 until no request is in flight). Status: GET /__relay/status (JSON) or /__relay/ (page).
 
+Pictures: on affected accounts the rejection rate climbs with the number of pictures in the
+conversation, up to almost every attempt with four or more, and Codex re-sends every old
+picture on every step. So a picture is sent until the model has answered once after it,
+and is a one-line text note from then on (trim_old_images). If a step brings several new
+pictures and keeps being rejected, they are combined into one numbered sheet
+(merge_images_after rejections). Codex's own conversation files are never touched.
+
 Nothing here logs request bodies, headers or tokens.
 """
+import base64
 import collections
 import html
 import http.server
+import io
 import itertools
 import json
 import os
@@ -46,7 +55,7 @@ import urllib.request
 import requests
 
 NAME = "codex-retry-relay"
-VERSION = "2.0.1"
+VERSION = "2.1.0"
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 HOME = os.environ.get("CODEX_RELAY_HOME", HERE)
@@ -63,6 +72,8 @@ DEFAULTS = {
     "retry_budget_s": float(os.environ.get("CODEX_RELAY_BUDGET", "999999999")),
     "transient_budget_s": float(os.environ.get("CODEX_RELAY_TRANSIENT_BUDGET", "120")),
     "proxy": os.environ.get("CODEX_RELAY_PROXY", ""),
+    "trim_old_images": True,
+    "merge_images_after": 3,  # rejections; 0 = never
     "log_max_mb": 5.0,
     "max_preamble_mb": 16.0,
 }
@@ -178,6 +189,7 @@ _stats_lock = threading.Lock()
 STATS = collections.OrderedDict(
     requests=0, ok=0, ok_after_retry=0, capacity_rejections=0, transient_retries=0,
     gave_up=0, errors_passed=0, client_cancelled=0, late_capacity=0,
+    old_images_trimmed=0, image_sheets_sent=0,
 )
 CLIENTS = collections.Counter()
 RECENT = collections.deque(maxlen=60)
@@ -191,6 +203,150 @@ def active(delta):
 def stat(key, n=1):
     with _stats_lock:
         STATS[key] += n
+
+
+# ---------------------------------------------------------------- pictures in the conversation
+
+OLD_IMAGE_NOTE = ("[Picture not repeated here: you already saw it in an earlier step. "
+                  "If you need to look at it again, open the file again.]")
+SHEET_NOTE = ("[New picture {k} of {n}: it is picture {k} on the numbered sheet further down. "
+              "If the sheet is too small to read, open this file again on its own.]")
+SHEET_INTRO = "[Sheet combining the {n} new pictures, numbered 1 to {n}:]"
+
+
+def unpack(raw, encoding):
+    if not encoding:
+        return raw
+    if encoding != "zstd":
+        raise ValueError("unsupported encoding")
+    try:
+        import zstandard
+    except ImportError:
+        from compression import zstd  # Python 3.14+
+        return zstd.decompress(raw)
+    return zstandard.ZstdDecompressor().decompressobj().decompress(raw)
+
+
+def pack(req, encoding):
+    text = json.dumps(req, ensure_ascii=False, separators=(",", ":"))
+    try:
+        raw = text.encode("utf-8")
+    except UnicodeEncodeError:  # a lone surrogate, e.g. half an emoji in truncated tool output
+        raw = json.dumps(req, separators=(",", ":")).encode("ascii")
+    if not encoding:
+        return raw
+    try:
+        import zstandard
+    except ImportError:
+        from compression import zstd
+        return zstd.compress(raw)
+    return zstandard.ZstdCompressor(level=3).compress(raw)
+
+
+def model_made(item):
+    """True for items the model produced (Codex writes tool outputs only after the whole answer)."""
+    kind = str(item.get("type") or "message")
+    return kind == "reasoning" or kind.endswith("_call") or (kind == "message" and item.get("role") == "assistant")
+
+
+def find_images(req):
+    """[(parts list, index)] of the pictures the model has already answered after, and of the new ones."""
+    items = [i for i in req.get("input") or [] if isinstance(i, dict)]
+    last = max((n for n, i in enumerate(items) if model_made(i)), default=-1)
+    old, new = [], []
+    for n, item in enumerate(items):
+        for key in ("content", "output"):
+            parts = item.get(key)
+            if isinstance(parts, list):
+                (old if n < last else new).extend(
+                    (parts, i) for i, p in enumerate(parts) if isinstance(p, dict) and p.get("type") == "input_image")
+    return old, new
+
+
+def image_sheet(urls):
+    """Combine data: URL pictures into one numbered sheet; returns a data: URL."""
+    from PIL import Image, ImageDraw, ImageFont
+    pics = []
+    for u in urls:
+        head, data = u.split(",", 1)
+        if not head.startswith("data:image") or "base64" not in head:
+            raise ValueError("not an inline picture")
+        pics.append(Image.open(io.BytesIO(base64.b64decode(data))).convert("RGBA"))
+    cols = 1
+    while cols * cols < len(pics):
+        cols += 1
+    rows = [pics[i:i + cols] for i in range(0, len(pics), cols)]
+    gap, label = 16, 40
+    width = max(sum(p.width + gap for p in r) for r in rows) + gap
+    height = sum(max(p.height for p in r) + label + gap for r in rows) + gap
+    sheet = Image.new("RGB", (width, height), "white")
+    draw = ImageDraw.Draw(sheet)
+    try:
+        font = ImageFont.truetype("arial.ttf", 30)
+    except OSError:
+        font = ImageFont.load_default()
+    y, k = gap, 0
+    for r in rows:
+        x = gap
+        for p in r:
+            k += 1
+            draw.text((x, y), f"Picture {k}", fill="red", font=font)
+            sheet.paste(p, (x, y + label), p)
+            x += p.width + gap
+        y += max(p.height for p in r) + label + gap
+    if max(sheet.size) > 4096:
+        sheet.thumbnail((4096, 4096))
+    out = io.BytesIO()
+    sheet.save(out, "PNG")
+    mime = "png"
+    if out.tell() > 4 * 1048576:
+        out = io.BytesIO()
+        sheet.save(out, "JPEG", quality=90)
+        mime = "jpeg"
+    return f"data:image/{mime};base64," + base64.b64encode(out.getvalue()).decode("ascii")
+
+
+class Pictures:
+    """The pictures of one /responses request. Any surprise leaves the request as Codex sent it."""
+
+    def __init__(self, body, encoding):
+        self.body, self.encoding, self.trimmed, self.new, self.req = body, encoding, 0, 0, None
+        try:
+            raw = unpack(body, encoding)
+            if b'"input_image"' not in raw:
+                return
+            req = json.loads(raw)
+            old, new = find_images(req)
+            self.new = len(new)
+            if old and setting("trim_old_images"):
+                for parts, i in old:
+                    parts[i] = {"type": "input_text", "text": OLD_IMAGE_NOTE}
+                self.body, self.trimmed = pack(req, encoding), len(old)
+            if len(new) > 1:
+                self.req = req  # kept only while a sheet may still be needed
+        except Exception as e:
+            log(f"pictures left as they are: {type(e).__name__}")
+            self.body, self.trimmed, self.req = body, 0, None
+
+    def merged(self):
+        """The request with its new pictures on one sheet, or None if that is not possible."""
+        req, self.req = self.req, None
+        if req is None:
+            return None
+        try:
+            _, new = find_images(req)
+            parts_of = [parts[i] for parts, i in new]
+            sheet = {"type": "input_image", "image_url": image_sheet([p["image_url"] for p in parts_of])}
+            details = [p["detail"] for p in parts_of if p.get("detail")]
+            if details:
+                sheet["detail"] = "original" if "original" in details else details[0]
+            for k, (parts, i) in enumerate(new, 1):
+                parts[i] = {"type": "input_text", "text": SHEET_NOTE.format(k=k, n=len(new))}
+            new[-1][0].extend([{"type": "input_text", "text": SHEET_INTRO.format(n=len(new))}, sheet])
+            return pack(req, self.encoding)
+        except Exception as e:
+            log(f"pictures not combined: {type(e).__name__}")
+            return None
 
 
 def client_tag(headers):
@@ -450,7 +606,15 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return
         body = self.read_body()
         self.client = client_tag(self.headers)
+        pics = None
+        if self.command == "POST" and "/responses" in self.path:
+            pics = Pictures(body, self.headers.get("Content-Encoding", "").strip().lower())
+            body = pics.body
+            if pics.trimmed:
+                stat("old_images_trimmed", pics.trimmed)
         self.req_info = f"req {len(body) // 1024}KB {self.headers.get('Content-Encoding', 'plain')}"
+        if pics and (pics.trimmed or pics.new):
+            self.req_info += f", pictures: {pics.new} new, {pics.trimmed} old left out"
         headers = {k: v for k, v in self.headers.items() if k.lower() not in HOP_BY_HOP}
         headers["Accept-Encoding"] = "gzip, deflate"
         url = UPSTREAM + self.path
@@ -463,6 +627,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
         attempt = 0
         rejections = 0
         transient_since = None
+        unmerged = None  # the request before its new pictures were combined
         while True:
             attempt += 1
             result, err_name = None, None
@@ -480,6 +645,11 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 kind, err_name = "network", type(e).__name__
             if result is not None and kind != "ok" and kind != "final":
                 result.resp.close()
+            if unmerged is not None and kind == "final":  # the sheet itself may be what was refused
+                log(f"{self.tag()} attempt {attempt}: sheet refused {result.seen[:2]}, back to separate pictures")
+                result.resp.close()
+                body, unmerged = unmerged, None
+                continue
 
             if kind == "overload" and retry_overload:
                 rejections += 1
@@ -494,6 +664,13 @@ class Handler(http.server.BaseHTTPRequestHandler):
                     if not self.wait_or_gone(delay):
                         self.cancelled(attempt, start)
                         return
+                    if pics and pics.req and 0 < setting("merge_images_after") <= rejections:
+                        sheet = pics.merged()
+                        if sheet:
+                            unmerged, body = body, sheet
+                            stat("image_sheets_sent")
+                            self.req_info += ", sent as one sheet"
+                            log(f"{self.tag()}: {pics.new} new pictures combined into one sheet")
                     continue
                 log(f"{self.tag()} attempt {attempt}: capacity, budget used ({elapsed:.0f}s), passing to Codex")
                 stat("gave_up")
@@ -606,6 +783,7 @@ def status():
         "uptime_s": int(time.time() - STARTED), "active": ACTIVE["n"], "draining": DRAIN["code"] is not None,
         "retry_delay_s": setting("retry_delay_s"), "retry_budget_s": setting("retry_budget_s"),
         "transient_budget_s": setting("transient_budget_s"),
+        "trim_old_images": setting("trim_old_images"), "merge_images_after": setting("merge_images_after"),
         "proxy": "relay.json" if setting("proxy").strip() else "system",
         "stats": stats, "clients": clients, "recent": recent,
     }
@@ -629,6 +807,7 @@ td,th{{border-bottom:1px solid #ddd;padding:4px 10px;text-align:left}} .ok{{colo
 <h1>{NAME} {e(s['version'])}</h1>
 <small>pid {s['pid']} · supervised {s['supervised']} · up {s['uptime_s'] // 60} min · active {s['active']} ·
 retry every {s['retry_delay_s']:g}s · capacity budget {secs(s['retry_budget_s'])} · transient budget {secs(s['transient_budget_s'])} ·
+old pictures {'left out' if s['trim_old_images'] else 'kept'} ·
 proxy {e(s['proxy'])} · refreshes every 3 s</small>
 <div class=wrap><table>{stats}</table><table><tr><th colspan=2>requests by client</th></tr>{clients}</table></div>
 <table><tr><th>time</th><th>client</th><th>path</th><th>model</th><th>outcome</th><th>attempts</th><th>seconds</th></tr>{rows}</table>

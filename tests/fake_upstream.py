@@ -1,5 +1,6 @@
 """Fake chatgpt.com for the offline tests. The ?mode= query picks the behaviour; each mode
 counts its own requests, so a test can say "fail twice, then succeed"."""
+import base64
 import collections
 import http.server
 import json
@@ -8,6 +9,7 @@ import sys
 import time
 
 COUNT = collections.Counter()
+LAST = {}  # mode -> the last body received
 
 OVERLOAD = {"type": "service_unavailable_error", "code": "server_is_overloaded",
             "message": "Our servers are currently overloaded. Please try again later."}
@@ -30,6 +32,8 @@ class H(http.server.BaseHTTPRequestHandler):
     def do_GET(self):
         if self.path.startswith("/__count"):
             return self.json(200, dict(COUNT))
+        if self.path.startswith("/__last"):
+            return self.json(200, LAST.get(self.path.split("mode=")[-1]))
         self.json(200, {"models": ["x"], "auth_seen": bool(self.headers.get("Authorization"))})
 
     def sse_start(self, ctype=True):
@@ -58,6 +62,13 @@ class H(http.server.BaseHTTPRequestHandler):
         mode = self.path.split("mode=")[-1] if "mode=" in self.path else "normal"
         COUNT[mode] += 1
         k = COUNT[mode]
+        LAST[mode] = {"body": base64.b64encode(body).decode(), "encoding": self.headers.get("Content-Encoding", "")}
+        if mode.startswith("pics"):
+            n = body.count(b"data:image") if not LAST[mode]["encoding"] else 0
+            if mode == "picsrefuse" and b"numbered sheet" in body:
+                return self.json(400, {"error": {"type": "invalid_request_error", "message": "bad picture"}})
+            if (mode in ("picsmany", "picsrefuse") and n > 1 and k < 8) or (mode == "picsone" and k < 6):
+                return self.json(503, {"error": OVERLOAD})
         created = {"type": "response.created", "response": {"id": "r%d" % k, "model": "gpt-test", "error": None}}
         if mode == "always" or (mode == "normal" and k == 1):
             return self.json(503, {"error": OVERLOAD})

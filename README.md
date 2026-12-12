@@ -2,11 +2,11 @@
 
 Codex（ChatGPT 登录）经常报 "Selected model is at capacity"。报错后它要按服务器的要求等 5–6 分钟才重试，重试几次还不行就直接放弃。
 
-这个本地中转在被拒后 0.5 秒就重发，一直发到 OpenAI 接受为止，Codex 那边看不到报错。Windows 上的 **Codex 命令行、Codex 桌面端和 VS Code 插件**都能用。
+这个本地中转在被拒后 0.1 秒就重发，一直发到 OpenAI 接受为止，Codex 那边看不到报错。Windows 上的 **Codex 命令行、Codex 桌面端和 VS Code 插件**都能用。
 
 ## 安装
 
-需要 Windows、Python 3.8 以上，并装好 `requests`（`pip install requests`）。
+需要 Windows、Python 3.8 以上，并装好这几个包：`pip install requests zstandard pillow`。后两个用来处理对话里的图片。
 
 ```powershell
 git clone https://github.com/LiChuan3/codex-retry-relay "$env:USERPROFILE\.codex-retry"
@@ -54,7 +54,7 @@ powershell -ExecutionPolicy Bypass -File "$env:USERPROFILE\.codex-retry\uninstal
 
 ## 工作方式
 
-中转把每个请求原样转发给 `https://chatgpt.com`。默认走系统代理，也可以在 `relay.json` 里指定。在模型开始输出之前，中转会先把服务器的回复缓存下来，判断属于哪一类：
+除了图片（见下一节），中转把每个请求原样转发给 `https://chatgpt.com`。默认走系统代理，也可以在 `relay.json` 里指定。在模型开始输出之前，中转会先把服务器的回复缓存下来，判断属于哪一类：
 
 | 情况 | 例子 | 怎么处理 |
 |---|---|---|
@@ -70,22 +70,36 @@ powershell -ExecutionPolicy Bypass -File "$env:USERPROFILE\.codex-retry\uninstal
 - **WebSocket 一律回 426**：Codex 会在这个会话里改用 HTTPS。每个 HTTPS 请求都是完整的，可以安全重发。代价是每一步都要上传整段对话。
 - **Codex 不会自己放弃**：Codex 等待回复头时没有超时，所以中转可以一直重发，Codex 只会觉得在等。
 
+## 对话里的图片
+
+受影响的账号上，对话里的图片越多，越容易被判满载：有 4 张以上时几乎每次都被拒。Codex 每一步都会把历史里的所有图片重新发一遍，所以看过几张图的对话会越来越卡，最后完全发不出去。中转这样处理：
+
+- **旧图片不重复发**：一张新图照常发给模型。模型看过并回答之后，后面的请求里这张图换成一行文字说明，需要时模型可以重新打开文件。
+- **同时打开多张新图**：先原样发；被拒 `merge_images_after` 次后，拼成一张带编号的图再发。如果服务器不接受拼图，就换回原来的多张图。
+- **不改对话记录**：只改发出去的请求，`~/.codex` 里的对话文件不动，Codex 界面里照样能看到图片。
+
+代价是模型不能一直盯着旧图。需要反复对比图片时，让它重新打开，或者把 `trim_old_images` 设成 `false`。
+
 ## 设置
 
 `relay.json` 保存后立刻生效，不用重启：
 
 ```json
 {
-  "retry_delay_s": 0.5,
+  "retry_delay_s": 0.1,
   "retry_budget_s": 999999999,
   "transient_budget_s": 120,
-  "proxy": ""
+  "proxy": "",
+  "trim_old_images": true,
+  "merge_images_after": 3
 }
 ```
 
 - `retry_delay_s`：满载被拒后隔多少秒重发。
 - `retry_budget_s`：同一个请求最多连续重发多少秒，超过后把错误交还给 Codex。设很大就是不限时。
 - `transient_budget_s`：临时故障最多重试多少秒。
+- `trim_old_images`：模型看过的图片是否不再重复发送。
+- `merge_images_after`：同一步有多张新图时，被拒几次后拼成一张。设为 0 就是从不拼图。
 - `proxy`：留空表示用系统代理（先看环境变量 `HTTPS_PROXY`，再看 Windows 代理设置）。也可以直接写，例如 `"http://127.0.0.1:7897"`。
 
 ## 查看状态
@@ -108,6 +122,7 @@ powershell -ExecutionPolicy Bypass -File "$env:USERPROFILE\.codex-retry\uninstal
 ## 测试
 
 ```powershell
+pip install requests zstandard pillow
 python tests/run_tests.py
 ```
 
@@ -119,6 +134,7 @@ python tests/run_tests.py
 - 时限用完后交还
 - 开始输出后不再重试
 - 按 Esc 后停止重发
+- 旧图片换成说明、新图片保留、多张新图拼成一张、拼图被拒后换回原图
 - WebSocket 返回 426
 - 状态页
 - 设置热更新

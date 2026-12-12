@@ -1,5 +1,7 @@
 """Offline tests: a fake upstream plus real relay processes on spare ports.
 No network access, no real account. Run:  python tests/run_tests.py"""
+import base64
+import io
 import json
 import os
 import shutil
@@ -11,6 +13,8 @@ import time
 import unittest
 
 import requests
+import zstandard
+from PIL import Image
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 RELAY = os.path.join(os.path.dirname(HERE), "relay.py")
@@ -146,6 +150,83 @@ class RelayTest(unittest.TestCase):
         n = self.count("always")
         time.sleep(1.5)
         self.assertEqual(self.count("always"), n)
+
+    # ---- pictures
+
+    def send(self, mode, req, encoding=None, raw=None):
+        data = raw if raw is not None else json.dumps(req).encode()
+        headers = {"originator": "codex_test"}
+        if encoding == "zstd":
+            data = zstandard.ZstdCompressor().compress(data)
+            headers["Content-Encoding"] = "zstd"
+        r = self.s.post(self.base + "/responses?mode=" + mode, data=data, headers=headers)
+        last = client().get("http://127.0.0.1:%d/__last?mode=%s" % (UP, mode)).json()
+        got = base64.b64decode(last["body"])
+        if last["encoding"] == "zstd":
+            got = zstandard.ZstdDecompressor().decompressobj().decompress(got)
+        return r, data, got
+
+    @staticmethod
+    def pic(color="red", size=(40, 30)):
+        b = io.BytesIO()
+        Image.new("RGB", size, color).save(b, "PNG")
+        return {"type": "input_image", "image_url": "data:image/png;base64," + base64.b64encode(b.getvalue()).decode()}
+
+    def conversation(self, *new):
+        return {"model": "m", "input": [
+            {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "看图 \ud83d"}, self.pic("blue")]},
+            {"type": "reasoning", "encrypted_content": "x"},
+            {"type": "function_call", "call_id": "a", "name": "view_image", "arguments": "{}"},
+            {"type": "function_call_output", "call_id": "a", "output": [{"type": "input_text", "text": "old.png"}, self.pic("green")]},
+            {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "looking"}]},
+            {"type": "custom_tool_call", "call_id": "b", "name": "exec", "input": "x"},
+            {"type": "custom_tool_call_output", "call_id": "b", "output": [{"type": "input_text", "text": "new.png"}, *new]},
+        ]}
+
+    def test_old_pictures_become_notes_new_ones_stay(self):
+        for enc in (None, "zstd"):
+            req, new = self.conversation(self.pic()), self.pic()
+            r, _, got = self.send("picsok", req, enc)
+            self.assertEqual(r.status_code, 200)
+            out = json.loads(got)
+            self.assertEqual(out["input"][0]["content"][0], req["input"][0]["content"][0])
+            for part in (out["input"][0]["content"][1], out["input"][3]["output"][1]):
+                self.assertEqual(part["type"], "input_text")
+                self.assertIn("already saw it", part["text"])
+            self.assertEqual(out["input"][6]["output"][1], new)
+            for i in (1, 2, 4, 5):
+                self.assertEqual(out["input"][i], req["input"][i])
+
+    def test_requests_without_old_pictures_are_untouched(self):
+        for req in ({"input": "text with \"input_image\" in it"}, {"input": [{"role": "user", "content": [self.pic()]}]}):
+            _, sent, got = self.send("picsok", req)
+            self.assertEqual(sent, got)
+        _, sent, got = self.send("picsok", None, raw=b'{"input_image" broken json')
+        self.assertEqual(sent, got)
+
+    def test_several_new_pictures_are_combined_after_rejections(self):
+        req = self.conversation(self.pic("red", (300, 200)), self.pic("lime", (100, 400)), self.pic("blue", (50, 50)))
+        r, _, got = self.send("picsmany", req)
+        self.assertEqual(r.status_code, 200)
+        self.assertEqual(self.count("picsmany"), 4)  # 3 rejections, then the sheet
+        parts = json.loads(got)["input"][6]["output"]
+        pics = [p for p in parts if p["type"] == "input_image"]
+        self.assertEqual(len(pics), 1)
+        self.assertIn("New picture 2 of 3", parts[2]["text"])
+        sheet = Image.open(io.BytesIO(base64.b64decode(pics[0]["image_url"].split(",", 1)[1])))
+        colors = {c for _, c in sheet.convert("RGB").getcolors(10 ** 6)}
+        self.assertTrue({(255, 0, 0), (0, 255, 0), (0, 0, 255)} <= colors)
+
+    def test_refused_sheet_falls_back_to_separate_pictures(self):
+        r, _, got = self.send("picsrefuse", self.conversation(self.pic("red"), self.pic("lime")))
+        self.assertEqual(r.status_code, 200)
+        self.assertEqual(got.count(b"data:image"), 2)
+
+    def test_single_new_picture_is_never_replaced(self):
+        new = self.pic()
+        r, _, got = self.send("picsone", self.conversation(new))
+        self.assertEqual(r.status_code, 200)
+        self.assertEqual(json.loads(got)["input"][6]["output"][1], new)
 
     def test_get_websocket_status_dashboard_control(self):
         r = self.s.get(self.base + "/models", headers={"Authorization": "Bearer test"})

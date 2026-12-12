@@ -3,7 +3,7 @@
   Install or upgrade codex-retry-relay for the Codex CLI, desktop app and VS Code extension.
 
 .DESCRIPTION
-  1. Checks for Python 3 with the requests package.
+  1. Checks for Python 3 with the requests package (and zstandard + pillow for the picture handling).
   2. Starts the relay under its supervisor (restarts it after a crash or a hang) and registers
      the supervisor to start at logon (HKCU Run, no window).
   3. Adds one line at the top of ~/.codex/config.toml, after backing the file up:
@@ -34,6 +34,8 @@ $pyConsole = Join-Path (Split-Path $py) 'python.exe'
 if (-not (Test-Path $pyConsole)) { $pyConsole = $py }
 & $pyConsole -I -c 'import sys, requests; sys.exit(0 if sys.version_info >= (3, 8) else 1)' 2>$null
 if ($LASTEXITCODE -ne 0) { throw "Python at $pyConsole needs version 3.8+ and the requests package: `"$pyConsole`" -m pip install requests" }
+& $pyConsole -I -c 'import PIL, zstandard' 2>$null
+if ($LASTEXITCODE -ne 0) { Write-Warning "Conversations with pictures will still be rejected often until you run: `"$pyConsole`" -m pip install zstandard pillow" }
 $version = ([regex]::Match((Get-Content -Raw $RelayPy), 'VERSION = "([^"]+)"')).Groups[1].Value
 Write-Host "codex-retry-relay $version, Python: $py"
 
